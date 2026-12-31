@@ -8,8 +8,11 @@ tocás en los botones. Vive como un ícono en la bandeja del sistema, al lado de
 Carpetas:
   web/       la página de la tablet (index.html y el logo)
   sonidos/   los .mp3 / .wav que usan los botones de sonido
-  tools/     MultiMonitorTool (lo baja SBDeck.bat)
-  data/      config.json, deck.json (tus botones), tareas.json y sbdeck.log  (no se sube a GitHub)
+  tools/     MultiMonitorTool (se baja solo la primera vez que hace falta)
+  data/      tus botones, tareas, fondo y configuración, y sbdeck.log  (no se sube a GitHub)
+
+Con git o en la versión portable, sonidos/, tools/ y data/ están al lado del programa.
+En la versión instalada están en %APPDATA%\\SBDeck, así actualizar no toca nada tuyo.
 """
 import sys
 sys.coinit_flags = 0  # COM en modo multihilo; tiene que ir antes de importar comtypes/pycaw
@@ -19,21 +22,25 @@ import base64
 import ctypes
 import datetime as dt
 import glob
+import hashlib
 import io
 import ipaddress
 import json
 import logging
+import logging.handlers
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
-import warnings
 import webbrowser
+import zipfile
 from ctypes import wintypes
 from pathlib import Path
 
@@ -41,25 +48,39 @@ import numpy as np
 import psutil
 from aiohttp import WSMsgType, web
 
-BASE = Path(__file__).resolve().parent
-WEB = BASE / "web"
-DATA = BASE / "data"
-SOUNDS = BASE / "sonidos"
-DATA.mkdir(exist_ok=True)
-SOUNDS.mkdir(exist_ok=True)
+VERSION = "1.1.0"
+REPO = "UlisesSB/SBDeck"
+
+FROZEN = getattr(sys, "frozen", False)                       # True en el .exe
+BASE = Path(sys.executable if FROZEN else __file__).resolve().parent
+RES = Path(getattr(sys, "_MEIPASS", BASE))                   # lo que viene con el programa
+INSTALLED = FROZEN and not (BASE / "portable.txt").exists()
+HOME = Path(os.environ["APPDATA"]) / "SBDeck" if INSTALLED else BASE  # lo que es tuyo
+WEB = RES / "web"
+DATA = HOME / "data"
+SOUNDS = HOME / "sonidos"
+TOOLS = HOME / "tools"
+DATA.mkdir(parents=True, exist_ok=True)
+if not SOUNDS.exists():
+    SOUNDS.mkdir()
+    for f in (RES / "sonidos").glob("*"):
+        shutil.copy(f, SOUNDS)
 CONFIG_FILE = DATA / "config.json"
 DECK_FILE = DATA / "deck.json"
+SEEN_FILE = DATA / "version_avisada.json"
 TASKS_FILE = DATA / "tareas.json"
 STATE_FILE = DATA / "estado.json"
-TOOLS = BASE / "tools"
+LOOK_FILE = DATA / "apariencia.json"
+WALL_FILE = DATA / "fondo.jpg"
 MMT = TOOLS / "MultiMonitorTool.exe"
 FIRST_RUN = not CONFIG_FILE.exists()
+REPARAR = "volvé a instalar SBDeck" if FROZEN else "abrí SBDeck.bat"
 
+_logfile = logging.handlers.RotatingFileHandler(DATA / "sbdeck.log", maxBytes=1_000_000, backupCount=1, encoding="utf-8")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[logging.FileHandler(DATA / "sbdeck.log", encoding="utf-8"), logging.StreamHandler(sys.stdout)]
-    if sys.stdout else [logging.FileHandler(DATA / "sbdeck.log", encoding="utf-8")],
+    handlers=[_logfile, logging.StreamHandler(sys.stdout)] if sys.stdout else [_logfile],
 )
 log = logging.getLogger("sbdeck")
 
@@ -77,8 +98,9 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
-CFG = {"puerto": 8765, "solo_red_local": True, "ping_a": "1.1.1.1", "actualizar_al_iniciar": True}
+CFG = {"puerto": 8765, "solo_red_local": True, "ping_a": "1.1.1.1", "avisar_actualizaciones": True, "buscar_portadas": True}
 CFG.update(load_json(CONFIG_FILE, {}))
+CFG.pop("actualizar_al_iniciar", None)  # versiones viejas: actualizaba solo. Ahora solo avisa
 save_json(CONFIG_FILE, CFG)
 
 # ---------- dependencias opcionales: si falta una, esa parte se apaga y el resto sigue ----------
@@ -104,19 +126,18 @@ except Exception as e:
     HAS_KB = False
     log.warning("Atajos desactivados (keyboard): %s", e)
 try:
+    import winrt.windows.foundation  # noqa: F401  (los usa por dentro la librería)
+    import winrt.windows.foundation.collections  # noqa: F401
+    import winrt.windows.media  # noqa: F401
     from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as MediaManager
-    from winrt.windows.storage.streams import DataReader
+    from winrt.windows.storage.streams import (Buffer, DataReader, InMemoryRandomAccessStream, InputStreamOptions,
+                                               RandomAccessStreamReference)
     HAS_WINRT = True
-    try:
-        from winrt.windows.storage.streams import Buffer, InputStreamOptions
-        HAS_BUF = True
-    except Exception:
-        HAS_BUF = False
 except Exception as e:
     HAS_WINRT = False
     log.warning("Modo Música desactivado (winrt): %s", e)
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image
     HAS_PIL = True
 except Exception:
     HAS_PIL = False
@@ -138,10 +159,6 @@ except Exception:
     HAS_WIN32 = False
 
 CREATE_NO_WINDOW = 0x08000000
-
-
-def now_hm():
-    return dt.datetime.now().strftime("%H:%M")
 
 
 # =====================================================================================
@@ -180,7 +197,10 @@ def read_afterburner():
     for i in range(n):
         off = hsize + i * esize
         name = raw[off:off + 260].split(b"\0", 1)[0].decode("latin-1").strip()
+        unit = raw[off + 260:off + 520].split(b"\0", 1)[0].decode("latin-1").strip()
         val = struct.unpack_from("<f", raw, off + 260 * 5)[0]
+        if name.lower().endswith("power") and unit != "W":
+            continue  # algunas placas informan la potencia en %, acá se muestran watts
         if name and name not in out and abs(val) < 1e7:
             out[name] = val
     return out
@@ -204,7 +224,7 @@ class Pinger(threading.Thread):
 
 PINGER = Pinger()
 _net = {"t": time.time(), "r": psutil.net_io_counters().bytes_recv, "s": psutil.net_io_counters().bytes_sent}
-psutil.cpu_percent(None)
+psutil.cpu_percent(None, percpu=True)
 
 
 def pick(ab, *names):
@@ -213,6 +233,11 @@ def pick(ab, *names):
         if v is not None:
             return v
     return None
+
+
+def pick_gpu(ab, name):
+    """Con una sola placa el sensor se llama «GPU usage»; con dos, «GPU1 usage», «GPU2 usage»..."""
+    return pick(ab, "GPU " + name, name.capitalize(), "GPU1 " + name, "GPU2 " + name)
 
 
 def read_stats():
@@ -224,7 +249,8 @@ def read_stats():
     if fps is not None and fps <= 0:
         fps = None
     clocks = [v for k, v in ab.items() if re.fullmatch(r"CPU\d* clock", k)]
-    vram = pick(ab, "Memory usage")
+    vram = pick_gpu(ab, "memory usage")
+    cores = psutil.cpu_percent(None, percpu=True)
     vm = psutil.virtual_memory()
     io_ = psutil.net_io_counters()
     t = time.time()
@@ -244,9 +270,10 @@ def read_stats():
         "fps": fps,
         "low": pick(ab, "Framerate 1% low") if fps else None,
         "ft": pick(ab, "Frametime") if fps else None,
-        "cpu": {"t": pick(ab, "CPU temperature"), "u": psutil.cpu_percent(None), "c": freq},
-        "gpu": {"t": pick(ab, "GPU temperature", "GPU1 temperature"), "u": pick(ab, "GPU usage", "GPU1 usage"),
-                "v": vram / 1024 if vram is not None else None},
+        "cpu": {"t": pick(ab, "CPU temperature"), "u": sum(cores) / len(cores) if cores else None, "c": freq,
+                "w": pick(ab, "CPU power"), "cores": cores},
+        "gpu": {"t": pick_gpu(ab, "temperature"), "u": pick_gpu(ab, "usage"), "f": pick_gpu(ab, "fan speed"),
+                "w": pick_gpu(ab, "power"), "v": vram / 1024 if vram is not None else None},
         "ram": {"used": (vm.total - vm.available) / 2**30, "total": round(vm.total / 2**30)},
         "net": {"d": max(0, down), "u": max(0, up), "p": PINGER.ms},
     }
@@ -313,7 +340,6 @@ def resolve_app(name):
     part = sorted((a for a in apps if low in a["name"].lower()), key=lambda a: len(a["name"]))
     if part:
         return part[0]["path"]
-    import shutil
     return shutil.which(name)
 
 
@@ -393,7 +419,7 @@ def real_icon(kind, param):
 
 
 # =====================================================================================
-# Audio: mezclador por aplicación (pycaw) y espectro (soundcard)
+# Audio: mezclador por aplicación (pycaw) y espectro (PyAudioWPatch)
 # =====================================================================================
 PRETTY = {"chrome": "Chrome", "msedge": "Edge", "firefox": "Firefox", "discord": "Discord", "spotify": "Spotify",
           "obs64": "OBS", "steam": "Steam", "vlc": "VLC", "ms-teams": "Teams", "zoom": "Zoom",
@@ -657,13 +683,77 @@ class SpectrumThread(threading.Thread):
 # =====================================================================================
 # Música: sesión multimedia de Windows (YouTube Music en Chrome, Spotify, etc.)
 # =====================================================================================
+async def read_stream(ref):
+    """Lee una imagen que Windows entrega como referencia a un stream. None si está vacía."""
+    stream = await ref.open_read_async()
+    size = int(stream.size)
+    if size <= 0:
+        return None
+    try:
+        buf = await stream.read_async(Buffer(size), size, InputStreamOptions.READ_AHEAD)
+        data = bytes(buf)
+    except Exception as e:
+        log.info("Portada: pruebo la segunda forma de leerla (%s)", e)
+        data = b""
+    if not data:
+        reader = DataReader(stream.get_input_stream_at(0))
+        await reader.load_async(size)
+        arr = bytearray(size)
+        reader.read_bytes(arr)
+        data = bytes(arr)
+    return data
+
+
+def norm(t):
+    t = unicodedata.normalize("NFKD", (t or "").lower())
+    return " ".join(re.findall(r"[^\W_]+", "".join(c for c in t if not unicodedata.combining(c))))
+
+
+def clean_song(title, artist):
+    """Saca lo que no es parte del nombre: «(Official Video)», «- Topic», «VEVO»..."""
+    title = re.sub(r"[\(\[][^\)\]]*(video|audio|lyric|letra|oficial|official|visuali|remaster|hd|4k|mv)[^\)\]]*[\)\]]", "", title or "", flags=re.I)
+    return title.strip(" -|"), re.sub(r"( - topic|vevo)$", "", artist or "", flags=re.I).strip()
+
+
+def match_cover(results, title, artist):
+    """El primer resultado cuyo tema y artista coinciden de verdad con lo que suena."""
+    title, everything = norm(title), norm(f"{artist} {title}")
+    for r in results:
+        t, a = norm(re.sub(r"[\(\[].*", "", r.get("trackName", ""))), norm(r.get("artistName", ""))
+        if t and a and r.get("artworkUrl100") and (f" {t} " in f" {title} " or f" {title} " in f" {t} ") \
+                and (f" {a} " in f" {everything} " or (artist and norm(artist) and f" {norm(artist)} " in f" {a} ")):
+            return r["artworkUrl100"].replace("100x100", "600x600")
+    return None
+
+
+def find_cover(title, artist):
+    """Si el navegador no comparte la portada, la busca por nombre en el catálogo público de iTunes."""
+    title, artist = clean_song(title, artist)
+    if not title:
+        return None
+    q = urllib.parse.urlencode({"term": f"{artist} {title}".strip(), "entity": "song", "limit": 10})
+    ua = {"User-Agent": f"SBDeck/{VERSION}"}
+    with urllib.request.urlopen(urllib.request.Request(f"https://itunes.apple.com/search?{q}", headers=ua), timeout=8) as r:
+        url = match_cover(json.load(r).get("results", []), title, artist)
+    if not url:
+        return None
+    with urllib.request.urlopen(urllib.request.Request(url, headers=ua), timeout=8) as r:
+        return r.read()
+
+
 class Media:
+    # segundos desde que cambió el tema en los que se mira la portada: el navegador la manda tarde
+    # y a veces deja un rato la del tema anterior, por eso también se vuelve a mirar cuando ya hay una
+    LOOKS = (0, 1.5, 3, 5, 8, 12, 20)
+
     def __init__(self):
         self.mgr = None
         self.key = None
         self.art = None
-        self.art_tries = 0
-        self.art_t = 0
+        self.raw = None
+        self.since = 0
+        self.n = 0
+        self.searched = False
         self.err = None
 
     async def session(self):
@@ -671,6 +761,12 @@ class Media:
             return None
         if self.mgr is None:
             self.mgr = await MediaManager.request_async()
+        try:  # si hay varias (por ejemplo un video en pausa y música), la que está sonando
+            for s in self.mgr.get_sessions():
+                if int(s.get_playback_info().playback_status) == 4:
+                    return s
+        except Exception as e:
+            log.debug("Sesiones: %s", e)
         return self.mgr.get_current_session()
 
     @staticmethod
@@ -682,40 +778,37 @@ class Media:
                 return v
         return (aumid or "").split("!")[0].split(".")[0] or "Windows"
 
-    async def thumb(self, props):
-        if not HAS_PIL or props.thumbnail is None:
-            return None
-        stream = await props.thumbnail.open_read_async()
-        size = int(stream.size)
-        if size <= 0:
-            return None
-        data, errs = None, []
-        if HAS_BUF:
+    async def cover(self, props):
+        """Actualiza self.art si toca mirar. Devuelve True si cambió."""
+        if not HAS_PIL or self.n >= len(self.LOOKS) or time.time() - self.since < self.LOOKS[self.n]:
+            return False
+        self.n += 1
+        raw, how = None, "Windows"
+        try:
+            if props.thumbnail is not None:
+                raw = await read_stream(props.thumbnail)
+        except Exception as e:
+            self.err = f"No pude leer la portada: {e}"
+            log.info(self.err)
+        if raw is None and self.raw is None and self.n >= 3 and not self.searched and CFG.get("buscar_portadas", True):
+            self.searched, key, how = True, self.key, "iTunes"
             try:
-                buf = Buffer(size)
-                res = await stream.read_async(buf, size, InputStreamOptions.READ_AHEAD)
-                data = bytes(res)
+                raw = await in_thread(find_cover, props.title, props.artist)
             except Exception as e:
-                errs.append(f"read_async: {e}")
-        if not data:
-            try:
-                reader = DataReader(stream.get_input_stream_at(0))
-                await reader.load_async(size)
-                arr = bytearray(size)
-                reader.read_bytes(arr)
-                data = bytes(arr)
-            except Exception as e:
-                errs.append(f"read_bytes: {e}")
-        if not data:
-            try:
-                reader = DataReader(stream.get_input_stream_at(0))
-                await reader.load_async(size)
-                data = bytes(memoryview(reader.read_buffer(size)))
-            except Exception as e:
-                errs.append(f"read_buffer: {e}")
-        if not data:
-            raise RuntimeError("; ".join(errs))
-        return to_dataurl(Image.open(io.BytesIO(data)), 320, "JPEG")
+                log.info("No pude buscar la portada en internet: %s", e)
+            if key != self.key:
+                return False
+        if not raw or raw == self.raw:
+            return False
+        try:
+            self.art = to_dataurl(Image.open(io.BytesIO(raw)), 320, "JPEG")
+        except Exception as e:
+            self.err = f"La portada llegó en un formato que no entiendo: {e}"
+            log.info(self.err)
+            return False
+        self.raw, self.err = raw, None
+        log.info("Portada de «%s» (%s, %d KB)", props.title, how, len(raw) // 1024)
+        return True
 
     async def info(self):
         s = await self.session()
@@ -733,22 +826,10 @@ class Media:
             except Exception:
                 pass
         key = (props.title, props.artist)
-        art_changed = False
-        if key != self.key:
-            self.key, self.art, self.art_tries, self.art_t = key, None, 0, 0
-            art_changed = True
-        # el navegador a veces manda la portada unos segundos después del título: reintento
-        if self.art is None and self.art_tries < 8 and time.time() - self.art_t > 2:
-            self.art_tries += 1
-            self.art_t = time.time()
-            try:
-                art = await self.thumb(props)
-                if art:
-                    self.art, art_changed, self.err = art, True, None
-            except Exception as e:
-                self.err = f"portada: {e}"
-                if self.art_tries == 1:
-                    log.info("No pude leer la portada: %s", e)
+        art_changed = key != self.key
+        if art_changed:
+            self.key, self.art, self.raw, self.n, self.searched, self.since = key, None, None, 0, False, time.time()
+        art_changed = await self.cover(props) or art_changed
         info = {"title": props.title, "artist": " · ".join(x for x in (props.artist, props.album_title) if x),
                 "src": self.source(s.source_app_user_model_id), "playing": playing,
                 "pos": max(0, min(pos, dur)) if dur > 0 else 0, "dur": max(0, dur)}
@@ -820,6 +901,12 @@ def list_displays():
 
 
 def mmt(*args):
+    if not MMT.exists():
+        log.info("Bajo MultiMonitorTool de nirsoft.net")
+        req = urllib.request.Request("https://www.nirsoft.net/utils/multimonitortool-x64.zip", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as r, zipfile.ZipFile(io.BytesIO(r.read())) as z:
+            TOOLS.mkdir(exist_ok=True)
+            z.extractall(TOOLS)
     subprocess.run([str(MMT), *args], creationflags=CREATE_NO_WINDOW, timeout=20)
 
 
@@ -830,15 +917,13 @@ def run_display(param, on):
     off = st.get("apagados", [])
     restore = param == "extender" or on is False or (on is None and off)
     if restore:
-        if off and MMT.exists():
+        if off:
             mmt("/enable", *off)
         else:
             subprocess.Popen(["DisplaySwitch.exe", "/extend"], creationflags=CREATE_NO_WINDOW)
         st["apagados"] = []
         save_json(STATE_FILE, st)
         return
-    if not MMT.exists():
-        raise RuntimeError("falta tools\\MultiMonitorTool.exe: abrí SBDeck.bat")
     disp = list_displays()
     m = re.fullmatch(r"solo:(\d+)", param)
     keep = rf"\\.\DISPLAY{m.group(1)}" if m else next((d["name"] for d in disp if d["primary"]), None)
@@ -922,6 +1007,23 @@ async def fill_icons(deck):
         await HUB.broadcast("deck", deck)
 
 
+def save_look(d):
+    """Guarda fondo y colores. La versión de la imagen (v) la maneja solo la PC."""
+    look = {k: d[k] for k in ("w", "dim", "op", "ac", "auto") if k in d}
+    look["v"] = load_json(LOOK_FILE, {}).get("v")
+    save_json(LOOK_FILE, look)
+    return look
+
+
+def save_wall(dataurl):
+    img = Image.open(io.BytesIO(base64.b64decode(dataurl.split(",", 1)[1]))).convert("RGB")
+    img.thumbnail((1920, 1920))
+    img.save(WALL_FILE, "JPEG", quality=84)
+    look = {"dim": 10, "op": 100, "ac": "#a77bff", "auto": False, **load_json(LOOK_FILE, {}), "w": 9, "v": int(time.time())}
+    save_json(LOOK_FILE, look)
+    return {"w": 9, "v": look["v"]}
+
+
 async def do_action(ws, d):
     kind, param, on = d.get("kind"), (d.get("param") or "").strip(), d.get("on")
     try:
@@ -972,6 +1074,10 @@ async def handle(ws, m):
     elif t == "tasks" and isinstance(d, list):
         save_json(TASKS_FILE, d)
         await HUB.broadcast("tasks", d, skip=ws)
+    elif t == "look" and isinstance(d, dict):
+        await HUB.broadcast("look", save_look(d), skip=ws)
+    elif t == "wall" and isinstance(d, str):
+        await HUB.broadcast("look", await in_thread(save_wall, d))
     elif t == "deck" and isinstance(d, dict):
         save_json(DECK_FILE, d)
         await HUB.broadcast("deck", d, skip=ws)
@@ -1010,7 +1116,9 @@ async def ws_handler(request):
     HUB.clients[ws] = {"mode": None}
     log.info("Tablet conectada desde %s", request.remote)
     try:
+        await HUB.send(ws, "look", load_json(LOOK_FILE, None))
         await HUB.send(ws, "deck", load_json(DECK_FILE, None))
+        await HUB.send(ws, "news", NEW.get("tag"))
         if AUDIO.ok:
             await HUB.send(ws, "mixer", AUDIO.mixer())
             await HUB.send(ws, "mic", {"muted": AUDIO.mic_muted()})
@@ -1034,6 +1142,14 @@ async def index(request):
     if not allowed(request):
         raise web.HTTPForbidden()
     return web.FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+async def wall(request):
+    if not allowed(request):
+        raise web.HTTPForbidden()
+    if not WALL_FILE.exists():
+        raise web.HTTPNotFound()
+    return web.FileResponse(WALL_FILE)
 
 
 async def api_tasks(request):
@@ -1064,10 +1180,10 @@ def status_list():
          "note": None if ab else "Abrí Afterburner y activá los sensores en Configuración → Supervisión"},
         {"name": "Mezclador por aplicación", "ok": bool(AUDIO.ok and AUDIO.spk_vol is not None)},
         {"name": "Espectro de audio", "ok": HAS_PA and not spec_err,
-         "note": ("Falta PyAudioWPatch: abrí SBDeck.bat" if not HAS_PA else spec_err)},
+         "note": ("Falta PyAudioWPatch: " + REPARAR if not HAS_PA else spec_err)},
         {"name": "Música de Windows y portadas", "ok": HAS_WINRT and not MEDIA.err, "note": MEDIA.err},
         {"name": "Atajos de teclado", "ok": HAS_KB},
-        {"name": "Apagar monitores", "ok": MMT.exists(), "note": None if MMT.exists() else "Abrí SBDeck.bat para bajar MultiMonitorTool"},
+        {"name": "Apagar monitores", "ok": True, "note": None if MMT.exists() else "La primera vez baja MultiMonitorTool solo"},
         {"name": "Logos reales de programas", "ok": HAS_ICO and HAS_WIN32},
         {"name": "Se abre solo al prender la PC", "ok": startup_enabled(),
          "note": None if startup_enabled() else "Clic derecho en el ícono de SBDeck → Iniciar con Windows"},
@@ -1075,6 +1191,54 @@ def status_list():
 
 
 # ---------- actualizaciones desde GitHub ----------
+# SBDeck solo avisa: una notificación por versión, un punto en Ajustes y una línea en el menú de la bandeja.
+# No baja ni instala nada hasta que hacés clic en «Instalar».
+NEW = {}  # versión nueva encontrada: {"tag", "page", "url", "name", "sha"}
+
+
+def ver(t):
+    return tuple(int(n) for n in re.findall(r"\d+", t)[:3])
+
+
+def check_release():
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": "SBDeck"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        rel = json.load(r)
+    NEW.clear()
+    if ver(rel["tag_name"]) > ver(VERSION):
+        a = next((a for a in rel["assets"] if "Setup" in a["name"]), {})
+        NEW.update(tag=rel["tag_name"], page=rel["html_url"], url=a.get("browser_download_url"), name=a.get("name"),
+                   sha=(a.get("digest") or "").removeprefix("sha256:"))
+    return bool(NEW)
+
+
+def install_release():
+    if not FROZEN and (BASE / ".git").exists() and shutil.which("git"):
+        changed, info = git_update()
+        if not changed:
+            notify(f"Sin cambios: {info}")
+        elif any(f.endswith(".py") or f == "requirements.txt" for f in info):
+            restart()
+        return
+    if not INSTALLED or not NEW.get("url"):  # la portable y el ZIP se reemplazan a mano
+        webbrowser.open(NEW["page"])
+        return
+    path = Path(os.environ["TEMP"]) / NEW["name"]
+    with urllib.request.urlopen(NEW["url"], timeout=60) as r:
+        data = r.read()
+    if NEW["sha"] and hashlib.sha256(data).hexdigest() != NEW["sha"]:
+        raise RuntimeError("la descarga llegó dañada")
+    path.write_bytes(data)
+    subprocess.Popen([str(path), "/SILENT"])  # el instalador cierra SBDeck, actualiza y lo vuelve a abrir
+
+
+def notify(msg):
+    try:
+        TRAY.notify(msg, "SBDeck")
+    except Exception:
+        pass
+
+
 def git(*args, timeout=60):
     return subprocess.run(["git", *args], cwd=BASE, capture_output=True, text=True,
                           creationflags=CREATE_NO_WINDOW, timeout=timeout)
@@ -1082,9 +1246,6 @@ def git(*args, timeout=60):
 
 def git_update():
     """git pull. Devuelve (hubo_cambios, archivos o mensaje)."""
-    import shutil
-    if not (BASE / ".git").exists() or not shutil.which("git"):
-        return False, "SBDeck no está instalado con git"
     before = git("rev-parse", "HEAD").stdout.strip()
     r = git("pull", "--ff-only")
     if r.returncode != 0:
@@ -1105,18 +1266,43 @@ def restart():
     LOOP.call_soon_threadsafe(STOP.set)
 
 
-def update_and_maybe_restart(notify=False):
+def update(manual=False):
+    """Mira si salió una versión nueva y avisa. Nunca la instala."""
     try:
-        changed, info = git_update()
+        found = check_release()
     except Exception as e:
-        changed, info = False, str(e)
-    if changed and any(f.endswith(".py") or f == "requirements.txt" for f in info):
-        restart()
-    elif notify and TRAY:
+        log.info("No pude buscar actualizaciones: %s", e)
+        if manual:
+            notify("No pude buscar actualizaciones. Probá más tarde.")
+        return
+    try:
+        TRAY.update_menu()  # aparece «Instalar SBDeck vX»
+    except Exception:
+        pass
+    asyncio.run_coroutine_threadsafe(HUB.broadcast("news", NEW.get("tag")), LOOP)
+    seen = load_json(SEEN_FILE, None)
+    if found and (manual or seen != NEW["tag"]):
+        save_json(SEEN_FILE, NEW["tag"])
+        notify(f"Salió SBDeck {NEW['tag']}. Si querés instalarla, está en el menú de este ícono.")
+    elif manual:
+        notify(f"Ya tenés la última versión ({VERSION})")
+
+
+def update_loop():
+    """Una vez al arrancar y después una por día."""
+    while True:
+        update()
+        time.sleep(24 * 3600)
+
+
+def in_background(fn, *a):
+    def run():
         try:
-            TRAY.notify("Actualizado" if changed else f"Sin cambios: {info}", "SBDeck")
-        except Exception:
-            pass
+            fn(*a)
+        except Exception as e:
+            log.warning("%s: %s", fn.__name__, e)
+            notify(f"No se pudo: {e}")
+    threading.Thread(target=run, daemon=True).start()
 
 
 # ---------- bucles ----------
@@ -1162,7 +1348,7 @@ async def audio_loop():
             SPEC_ON.set()
             if AUDIO.ok:
                 await HUB.broadcast("levels", AUDIO.levels())
-            err = None if HAS_PA else "Falta PyAudioWPatch: abrí SBDeck.bat en la PC"
+            err = None if HAS_PA else f"Falta PyAudioWPatch: {REPARAR} en la PC"
             if HAS_PA and (MIC_AN.err or OUT_AN.err):
                 err = "No se pudo escuchar el audio (" + (OUT_AN.err or MIC_AN.err) + ")"
             await HUB.broadcast("spectrum", {"mic": MIC_AN.get(), "out": OUT_AN.get(), "err": err})
@@ -1211,6 +1397,8 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def startup_cmd():
+    if FROZEN:
+        return f'"{sys.executable}"'
     pyw = Path(sys.executable).with_name("pythonw.exe")
     return f'"{pyw}" "{BASE / "sbdeck.py"}"'
 
@@ -1250,8 +1438,9 @@ def run_tray(url, port):
         pystray.MenuItem(f"Tablet: {url}", None, enabled=False),
         pystray.MenuItem("Configurar desde la PC", lambda: webbrowser.open(config_url), default=True),
         pystray.MenuItem("Abrir carpeta de sonidos", lambda: os.startfile(SOUNDS)),
-        pystray.MenuItem("Buscar actualizaciones",
-                         lambda: threading.Thread(target=update_and_maybe_restart, args=(True,), daemon=True).start()),
+        pystray.MenuItem(lambda _i: f"Instalar SBDeck {NEW.get('tag')}", lambda: in_background(install_release),
+                         visible=lambda _i: bool(NEW)),
+        pystray.MenuItem(f"Buscar actualizaciones (tenés la {VERSION})", lambda: in_background(update, True)),
         pystray.MenuItem("Iniciar con Windows", lambda: toggle_startup(), checked=lambda _i: startup_enabled()),
         pystray.MenuItem("Ver registro", lambda: os.startfile(DATA / "sbdeck.log")),
         pystray.MenuItem("Salir", quit_app),
@@ -1273,6 +1462,17 @@ def alert(msg):
     ctypes.windll.user32.MessageBoxW(None, msg, "SBDeck", 0x30)
 
 
+def make_app():
+    app = web.Application()
+    app.router.add_get("/", index)
+    app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/fondo.jpg", wall)
+    app.router.add_post("/api/tareas", api_tasks)
+    app.router.add_post("/api/salir", api_quit)
+    app.router.add_static("/", WEB, show_index=False)
+    return web.AppRunner(app, access_log=None, shutdown_timeout=1)
+
+
 async def main():
     global LOOP, STOP
     LOOP = asyncio.get_running_loop()
@@ -1280,13 +1480,7 @@ async def main():
     port = int(CFG["puerto"])
     url = f"http://{local_ip()}:{port}"
 
-    app = web.Application()
-    app.router.add_get("/", index)
-    app.router.add_get("/ws", ws_handler)
-    app.router.add_post("/api/tareas", api_tasks)
-    app.router.add_post("/api/salir", api_quit)
-    app.router.add_static("/", WEB, show_index=False)
-    runner = web.AppRunner(app, access_log=None)
+    runner = make_app()
     await runner.setup()
     try:  # si ya hay un SBDeck abierto (versión vieja), le pido que se cierre
         urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/salir", method="POST"), timeout=1)
@@ -1298,13 +1492,14 @@ async def main():
             break
         except OSError:
             if attempt == 19:
-                alert(f"El puerto {port} está ocupado. ¿SBDeck ya está abierto? Si no, cambiá el puerto en data\\config.json.")
+                alert(f"El puerto {port} está ocupado. ¿SBDeck ya está abierto? Si no, cambiá el puerto en {CONFIG_FILE}.")
                 return
             await asyncio.sleep(0.5)
 
-    log.info("SBDeck listo en %s  (Afterburner: %s, mezclador: %s, espectro: %s, música: %s)",
+    log.info("SBDeck %s listo en %s  (Afterburner: %s, mezclador: %s, espectro: %s, música: %s)", VERSION,
              url, "sí" if read_afterburner() else "no detectado", HAS_CAW, HAS_PA, HAS_WINRT)
-    if FIRST_RUN and not startup_enabled():
+    # con el instalador, abrirse con Windows es una casilla; la portable no toca el registro sola
+    if FIRST_RUN and not FROZEN and not startup_enabled():
         try:
             toggle_startup()
             log.info("Primera vez: SBDeck queda configurado para abrirse con Windows")
@@ -1313,29 +1508,78 @@ async def main():
     PINGER.start()
     if HAS_PA:
         SpectrumThread([MIC_AN, OUT_AN]).start()
-    if CFG.get("actualizar_al_iniciar", True):
-        threading.Thread(target=update_and_maybe_restart, daemon=True).start()
     deck = load_json(DECK_FILE, None)
     if deck:
         asyncio.ensure_future(fill_icons(deck))
-    tasks = [asyncio.ensure_future(guard(n, f)) for n, f in
-             (("sensores", stats_loop), ("audio", audio_loop), ("música", media_loop), ("web", web_watch_loop))]
+    loops = [("sensores", stats_loop), ("audio", audio_loop), ("música", media_loop)]
+    if not FROZEN:
+        loops.append(("web", web_watch_loop))
+    tasks = [asyncio.ensure_future(guard(n, f)) for n, f in loops]
     if HAS_TRAY:
         run_tray(url, port)
         if FIRST_RUN:
-            try:
-                TRAY.notify(f"SBDeck está andando. En la tablet abrí {url}", "SBDeck")
-            except Exception:
-                pass
+            notify(f"SBDeck está andando. En la tablet abrí {url}")
     else:
         log.info("Sin ícono de bandeja (falta pystray/Pillow). Cerrá esta ventana para salir.")
+    if CFG["avisar_actualizaciones"]:
+        in_background(update_loop)
     await STOP.wait()
     for t in tasks:
         t.cancel()
     await runner.cleanup()
+    try:
+        TRAY.stop()  # si no, el ícono queda vivo y el proceso viejo no termina
+    except Exception:
+        pass
+    logging.shutdown()
+    os._exit(0)
+
+
+async def self_test(out):
+    """«SBDeck.exe --probar resultado.json»: revisa que el programa armado tenga todo. Lo usa GitHub antes de publicar."""
+    r = {"version": VERSION, "mezclador": HAS_CAW, "espectro": HAS_PA, "atajos": HAS_KB, "musica": HAS_WINRT,
+         "bandeja": HAS_TRAY, "iconos": HAS_ICO and HAS_WIN32}
+
+    async def check(name, coro):
+        try:
+            r[name] = bool(await coro)
+        except Exception as e:
+            r[name] = False
+            r[name + "_error"] = repr(e)
+
+    async def cover():  # guarda bytes en un stream de Windows y los lee igual que una portada
+        stream = InMemoryRandomAccessStream()
+        await stream.write_async(b"SBDeck" * 5000)
+        return await read_stream(RandomAccessStreamReference.create_from_stream(stream)) == b"SBDeck" * 5000
+
+    async def page():
+        runner = make_app()
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 18765)
+        await site.start()
+        get = lambda p: urllib.request.urlopen("http://127.0.0.1:18765" + p, timeout=10).read()
+        ok = b"SBDeck" in await in_thread(get, "/") and (await in_thread(get, "/logo.png"))[:4] == b"\x89PNG"
+        await runner.cleanup()
+        return ok
+
+    async def stats():
+        s = await in_thread(read_stats)
+        return s["ram"]["total"] > 0 and len(s["cpu"]["cores"]) > 0 and len(to_bands(np.zeros(N_FFT, np.float32), 48000)) == 32
+
+    await check("portada", cover())
+    await check("pagina", page())
+    await check("sensores", stats())
+    r["sonidos"] = any(SOUNDS.glob("*.wav"))
+    r["logo"] = tray_image().size[0] > 0
+    # la portada tiene respaldo por internet: si esa lectura falla se informa, pero no frena la publicación
+    r["ok"] = all(v for k, v in r.items() if k not in ("version", "portada", "portada_error"))
+    save_json(out, r)
+    return 0 if r["ok"] else 1
 
 
 if __name__ == "__main__":
+    if "--probar" in sys.argv:
+        sys.exit(asyncio.run(self_test(sys.argv[-1])))
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

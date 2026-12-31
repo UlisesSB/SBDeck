@@ -1,0 +1,55 @@
+# Arma el instalador y la versión portable, y los publica en Releases.
+# Se usa de dos formas:
+#   - Actions → Publicar versión → Run workflow (crea el tag solo)
+#   - subiendo un tag: git tag v1.1.0 && git push origin v1.1.0
+# El número de versión sale de VERSION en sbdeck.py y las notas de CHANGELOG.md.
+name: Publicar versión
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar librerías
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+
+      - name: Instalar Inno Setup si no está
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.7.3 -y --no-progress
+          }
+
+      - name: Armar y probar
+        env:
+          PYTHONUTF8: "1"
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: python instalador/armar.py
+
+      - name: Publicar en Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' sbdeck.py)
+          files=("dist/SBDeck_Setup_$v.exe" "dist/SBDeck_Portable_$v.zip")
+          if gh release view "v$v" >/dev/null 2>&1; then
+            gh release upload "v$v" "${files[@]}" --clobber
+          else
+            gh release create "v$v" "${files[@]}" --target "$GITHUB_SHA" --title "SBDeck $v" --notes-file dist/notas.md
+          fi
